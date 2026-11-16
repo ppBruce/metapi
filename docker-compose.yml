@@ -1,7 +1,7 @@
-# ppBruce/metapi 1.8.9 custom deployment; persistent data remains in ./data/ppbruce.
+# ppBruce/metapi 1.9.8 custom deployment; persistent data remains in ./data/ppbruce.
 services:
   metapi:
-    image: metapi:1.9.5-custom
+    image: metapi:1.9.8-custom
     network_mode: host
     volumes:
     - ./data/ppbruce:/app/data
