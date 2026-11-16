@@ -14,6 +14,7 @@ type CenteredModalProps = {
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
   showCloseButton?: boolean;
+  className?: string;
 };
 
 export default function CenteredModal({
@@ -27,6 +28,7 @@ export default function CenteredModal({
   closeOnBackdrop = false,
   closeOnEscape = false,
   showCloseButton = true,
+  className = '',
 }: CenteredModalProps) {
   const presence = useAnimatedVisibility(open, 220);
   const titleId = useId();
@@ -79,7 +81,7 @@ export default function CenteredModal({
     >
       <div
         ref={dialogRef}
-        className={`modal-content ${presence.isVisible ? '' : 'is-closing'}`.trim()}
+        className={`modal-content ${presence.isVisible ? '' : 'is-closing'} ${className}`.trim()}
         style={{ width: `min(90vw, ${maxWidth}px)`, maxWidth: `${maxWidth}px` }}
         onClick={(event) => event.stopPropagation()}
         role="dialog"
@@ -96,7 +98,9 @@ export default function CenteredModal({
               onClick={onClose}
               aria-label={tr('关闭弹框')}
             >
-              ×
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" d="M6 6l12 12M18 6L6 18" />
+              </svg>
             </button>
           ) : null}
         </div>

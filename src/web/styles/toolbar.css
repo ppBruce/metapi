@@ -504,12 +504,6 @@
     border-radius: var(--radius-md);
   }
 
-  /* --- Modals --- */
-  .modal-content {
-    margin: 12px;
-    max-width: calc(100vw - 24px);
-    border-radius: var(--radius-lg);
-  }
 
   /* --- User Dropdown --- */
   .user-dropdown {
@@ -894,7 +888,6 @@
 
 .site-observability-log-link:hover {
   border-color: var(--color-primary);
-  transform: translateY(-1px);
   box-shadow: var(--shadow-sm);
 }
 
@@ -919,7 +912,6 @@
 }
 
 .site-availability-cell-link:hover {
-  transform: translateY(-1px);
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--color-border) 78%, transparent),
     0 2px 4px rgba(28,25,23, 0.12);

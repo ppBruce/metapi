@@ -9,6 +9,7 @@ import {
   isWafBlockedRuntimeFailure,
   matchesAnyPattern,
   resolveSiteRuntimeFailurePenalty,
+  shouldExcludeSiteForRequestFailure,
   SITE_TRANSIENT_FAILURE_PATTERNS,
   classifyProxyFailure,
   buildProxyFailureDisposition,
@@ -18,6 +19,74 @@ import {
 import { config } from '../config.js';
 
 describe('siteFailureClassification', () => {
+  it.each([
+    'quota exceeded',
+    'insufficient quota',
+    '额度已用尽（费用 0.666261 / 0.5）。请先在首页用 LDC 兑换额度后重试',
+  ])('treats HTTP 429 balance exhaustion as provider quota, not a temporary rate limit: %s', (errorText) => {
+    const context = { status: 429, errorText };
+    expect(buildProxyFailureDisposition(context)).toMatchObject({
+      class: 'quota_or_credit', retryChannel: true, cascadeEndpoint: false, cooldownScope: 'credential',
+    });
+    expect(isUsageLimitRateLimitFailure(context)).toBe(false);
+  });
+
+  it('classifies a short-window rate limit as capacity, even when wrapped in 5xx', () => {
+    // "Your requests to gpt-6.1-sol ... in eastus2 have exceeded token rate limit."
+    const real = 'Your requests to gpt-6.1-sol for gpt-6.1-sol in eastus2 have exceeded token rate limit.';
+    const disposition = buildProxyFailureDisposition({ status: 502, errorText: real, modelName: 'gpt-6.1-sol' });
+    expect(disposition).toMatchObject({
+      class: 'minute_rate_limit',
+      retryChannel: true,
+      retrySameChannelAfterWait: true,
+      // Recorded as a short congestion cooldown, but the site's health score
+      // keeps its normal path (penalty lowered above) — capacity is not outage.
+      cooldownScope: 'channel_model',
+    });
+    // Not a site outage: the sibling account on the same site is the cheapest
+    // recovery, so the site must stay usable and the session keeps its affinity.
+    expect(shouldExcludeSiteForRequestFailure({ status: 502, errorText: real })).toBe(false);
+    expect(disposition.clearSticky).toBe(false);
+    expect(disposition.clearLastSuccess).toBe(false);
+    expect(isLowValueFailoverFailureClass('minute_rate_limit')).toBe(false);
+  });
+
+  it.each([
+    'You have reached the request limit: maximum 10 requests in 1 minutes',
+    'maximum 200 tokens in 1 minute',
+  ])('uses the minute-capacity recovery for bounded one-minute limits: %s', (errorText) => {
+    expect(buildProxyFailureDisposition({ status: 429, errorText })).toMatchObject({
+      class: 'minute_rate_limit', retrySameChannelAfterWait: true,
+      cooldownScope: 'channel_model', clearSticky: false,
+    });
+    expect(isUsageLimitRateLimitFailure({ status: 429, errorText })).toBe(false);
+  });
+
+  it.each(['maximum 10 requests in 5 minutes', 'maximum 10 requests in 1 hour'])('does not treat a longer window as minute capacity: %s', (errorText) => {
+    expect(classifyProxyFailure({ status: 429, errorText }).class).not.toBe('minute_rate_limit');
+  });
+
+  it('scopes a peer-reported 408 first-byte timeout to the channel, not the whole site', () => {
+    // 对端 metapi 把它自己的首字哨兵当响应体回来时，这条 408 说的是「这一跳的线路慢」，
+    // 8 秒内就给了结论；整站排除会把同站其它健康渠道一起拉黑，请求只剩低质站点。
+    const peerTimeout = 'Upstream returned HTTP 408: first byte timeout (8s)';
+    expect(shouldExcludeSiteForRequestFailure({ status: 408, errorText: peerTimeout })).toBe(false);
+    // 本机哨兵意味着已在这一站等满一整段窗口，换站才是正确动作。
+    expect(shouldExcludeSiteForRequestFailure({ status: 408, errorText: 'first byte timeout (60s)' })).toBe(true);
+  });
+
+  it('keeps quota, credential and plain 5xx states out of the short-window class', () => {
+    for (const [status, errorText] of [
+      [502, 'Bad gateway'],
+      [401, 'invalid api key'],
+      [429, 'quota exceeded'],
+      [400, 'This model\'s maximum context length is 128000 tokens'],
+      [429, 'usage_limit_reached'],
+    ] as const) {
+      expect(classifyProxyFailure({ status, errorText }).class).not.toBe('minute_rate_limit');
+    }
+  });
+
   it('builds one disposition for retry and health mutation consumers', () => {
     expect(buildProxyFailureDisposition({
       status: 400,
@@ -80,10 +149,11 @@ describe('siteFailureClassification', () => {
     expect(matchesAnyPattern([/x/], 'axb')).toBe(true);
   });
 
-  it('detects usage-limit rate limit only on 429', () => {
-    expect(isUsageLimitRateLimitFailure({ status: 429, errorText: 'quota exceeded' })).toBe(true);
-    expect(isUsageLimitRateLimitFailure({ status: 500, errorText: 'quota exceeded' })).toBe(false);
+  it('detects temporary usage limits only on 429 without confusing quota exhaustion', () => {
+    expect(isUsageLimitRateLimitFailure({ status: 429, errorText: 'usage_limit_reached' })).toBe(true);
+    expect(isUsageLimitRateLimitFailure({ status: 500, errorText: 'usage_limit_reached' })).toBe(false);
     expect(isUsageLimitRateLimitFailure({ status: 429, errorText: 'random' })).toBe(false);
+    expect(isUsageLimitRateLimitFailure({ status: 429, errorText: 'quota exceeded' })).toBe(false);
   });
 
   it('classifies model / protocol / validation failures', () => {
@@ -359,6 +429,14 @@ describe('siteFailureClassification', () => {
     // A mid-flight reset is a channel blip, not a site verdict.
     expect(classifyProxyFailure({ status: 0, errorText: 'fetch failed (ECONNRESET)' }).cooldownScope)
       .toBe('channel');
+  });
+
+  it('stops cross-channel retries after two identical request-shape failures', async () => {
+    const { noteFailoverFailureAndShouldStop } = await import('./proxyChannelRetry.js');
+    const state = { lowValueStreak: 0, lastClass: null as string | null };
+    expect(classifyProxyFailure({ status: 400, errorText: 'gpt-6.1-sol requires Responses for tool calls' }).class).toBe('ambiguous_client');
+    expect(noteFailoverFailureAndShouldStop(state, 400, 'gpt-6.1-sol requires Responses for tool calls')).toBe(false);
+    expect(noteFailoverFailureAndShouldStop(state, 400, 'gpt-6.1-sol requires Responses for tool calls')).toBe(true);
   });
 
   it('stops the failover cascade after two consecutive transport failures', async () => {

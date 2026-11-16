@@ -20,8 +20,9 @@
 
 .modal-content {
   background: var(--color-bg-card);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg);
+  /* nested-radius: dialog shell sits one step above interactive elements (6-8px) */
+  border-radius: 14px;
+  box-shadow: 0 0 0 1px var(--color-border-light), 0 4px 12px rgba(0, 0, 0, 0.08), 0 16px 40px rgba(0, 0, 0, 0.14);
   width: min(90vw, 500px);
   max-width: 500px;
   max-height: calc(100vh - 32px);
@@ -30,8 +31,21 @@
   animation: scale-in 0.25s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+[data-theme="dark"] .modal-content {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
 .modal-content.is-closing {
   animation: scale-out 0.22s cubic-bezier(0.4, 0, 0.2, 1) both;
+}
+
+/* destructive dialogs: red ring + red header instead of the default hairline */
+.modal-content.modal-danger {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-danger) 45%, var(--color-border-light)), 0 4px 12px rgba(0, 0, 0, 0.08), 0 16px 40px rgba(0, 0, 0, 0.14);
+}
+
+.modal-content.modal-danger .modal-header {
+  color: var(--color-danger);
 }
 
 .modal-header {
@@ -88,11 +102,59 @@
 }
 
 .modal-footer {
-  padding: 0 24px 20px;
+  /* sticky so long forms keep their actions in view, mirrors the sticky header */
+  position: sticky;
+  bottom: 0;
+  background: var(--color-bg-card);
+  box-shadow: 0 -1px 0 var(--color-border-light);
+  padding: 12px 24px 20px;
   display: flex;
   gap: 8px;
   justify-content: flex-end;
   flex-wrap: wrap;
+}
+
+/* footer buttons match form control height (inputs are ~41px) so the action row doesn't read shrunken */
+.modal-footer .btn {
+  min-height: 38px;
+}
+
+@media (max-width: 768px) {
+  /* bottom sheet: the modern mobile dialog affordance — full width, top
+     radii only, slides up from the edge and sits on the home bar. */
+  .modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+    /* shortcut: hardcoded teal-black matches the brand rgba literals used
+       across select/modal; upgrade if the brand color ever moves. */
+    background: rgba(12, 20, 22, 0.55);
+  }
+  .modal-content {
+    /* CenteredModal sets width inline; the sheet must win over the inline style. */
+    width: 100% !important;
+    max-width: 100%;
+    margin: 0;
+    max-height: 90dvh;
+    border-radius: 16px 16px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+    animation: sheet-up 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .modal-content.is-closing {
+    animation: sheet-down 0.22s ease both;
+  }
+  .modal-footer .btn {
+    flex: 1 1 0;
+  }
+}
+
+@keyframes sheet-up {
+  from { transform: translateY(24px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+@keyframes sheet-down {
+  from { transform: translateY(0); opacity: 1; }
+  to { transform: translateY(24px); opacity: 0; }
 }
 
 .site-created-summary,

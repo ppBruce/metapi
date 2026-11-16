@@ -42,7 +42,16 @@ export const RETRYABLE_TIMEOUT_PATTERNS: RegExp[] = [
  * routing-health classification read the same definition.
  */
 export function isEmptyContentFailureText(upstreamErrorText?: string | null): boolean {
-  return /empty content|exhausted the output budget/i.test(upstreamErrorText || '');
+  return /empty content|exhausted the output budget|malformed tool call/i.test(upstreamErrorText || '');
+}
+
+/**
+ * 对端 metapi 把它自己的首字哨兵当 HTTP 408 响应体返回
+ * （`Upstream returned HTTP 408: first byte timeout (8s)`）。
+ * 那是「这一跳的上游线路慢」，且对端几秒内就给了结论；本机哨兵的 60s 超时不在其列。
+ */
+export function isPeerReportedFirstByteTimeout(upstreamErrorText?: string | null): boolean {
+  return /upstream returned http 408[^\n]*first byte time\r?\s*out/i.test(upstreamErrorText || '');
 }
 
 /**
@@ -64,6 +73,7 @@ export type ProxyFailureClass =
   | 'ambiguous_client'
   | 'endpoint_pool_down'
   | 'local_capacity'
+  | 'minute_rate_limit'
   | 'unknown';
 
 export type ProxyFailureDecision = {
@@ -84,6 +94,7 @@ const QUOTA_OR_CREDIT_PATTERNS: RegExp[] = [
   /预扣费额度失败/i,
   /用户剩余额度/i,
   /余额不足/i,
+  /额度已用尽/i,
   /quota\s+exceeded/i,
   /no\s+available\s+quota/i,
 ];
@@ -280,9 +291,29 @@ export function matchesAnyPattern(patterns: RegExp[], input?: string | null): bo
   return patterns.some((pattern) => pattern.test(text));
 }
 
+/**
+ * Short-window (per-minute) capacity rejection — the site's RPM/TPM bucket is
+ * full for this window. Upstreams wrap it in 429, but also in 5xx (a relay
+ * forwarding a shared model pool answers 502), so the text decides, not the
+ * status. Kept narrow: quota/credit exhaustion, credential death and
+ * long-window usage limits are different states with different recoveries.
+ */
+const MINUTE_RATE_LIMIT_PATTERNS: RegExp[] = [
+  /maximum\s+\d+\s+(?:requests?|tokens?)\s+(?:in|per)\s+1\s+minutes?\b/i,
+  /exceeded\s+(?:token|request|requests|rpm|tpm)\s+rate\s+limit/i,
+  /(?:requests?|tokens?)\s+per\s+(?:minute|min)\s+(?:limit\s+)?(?:exceeded|reached)/i,
+  /(?:rpm|tpm)\s+(?:limit\s+)?(?:exceeded|reached)/i,
+  /rate\s+limit\s+exceeded.*(?:per\s+minute|retry\s+after)/i,
+];
+
+export function isMinuteRateLimitFailure(context: SiteRuntimeFailureContext = {}): boolean {
+  return matchesAnyPattern(MINUTE_RATE_LIMIT_PATTERNS, context.errorText);
+}
+
 export function isUsageLimitRateLimitFailure(context: SiteRuntimeFailureContext = {}): boolean {
   const status = typeof context.status === 'number' ? context.status : 0;
   if (status !== 429) return false;
+  if (isMinuteRateLimitFailure(context) || isQuotaOrCreditFailure(context)) return false;
   return matchesAnyPattern(USAGE_LIMIT_RATE_LIMIT_PATTERNS, context.errorText);
 }
 
@@ -340,6 +371,12 @@ export function isWafBlockedRuntimeFailure(context: SiteRuntimeFailureContext = 
 export function resolveSiteRuntimeFailurePenalty(context: SiteRuntimeFailureContext = {}): number {
   const status = typeof context.status === 'number' ? context.status : 0;
   const errorText = (context.errorText || '').trim();
+
+  if (isMinuteRateLimitFailure({ status, errorText })) {
+    // A full per-minute bucket is capacity, not site health: penalising it like
+    // a 5xx demotes a perfectly good site for the rest of the scoring window.
+    return 0.2;
+  }
 
   if (isUsageLimitRateLimitFailure({ status, errorText })) {
     return 0.4;
@@ -424,7 +461,7 @@ export function resolveSiteRuntimeFailurePenalty(context: SiteRuntimeFailureCont
 export function isTransientSiteRuntimeFailure(context: SiteRuntimeFailureContext = {}): boolean {
   const status = typeof context.status === 'number' ? context.status : 0;
   const errorText = (context.errorText || '').trim();
-  if (isUsageLimitRateLimitFailure({ status, errorText })) {
+  if (isUsageLimitRateLimitFailure({ status, errorText }) || isQuotaOrCreditFailure({ status, errorText })) {
     return false;
   }
   if (isModelScopedRuntimeFailure({ status, errorText })) {
@@ -577,6 +614,19 @@ export function classifyProxyFailure(context: SiteRuntimeFailureContext = {}): P
     };
   }
 
+  if (isMinuteRateLimitFailure(ctx)) {
+    return {
+      class: 'minute_rate_limit',
+      // Same-channel wait first (disposition.retrySameChannelAfterWait); the
+      // channel keeps serving, so a repeat must NOT end the request before the
+      // sibling/new-site channel gets its turn.
+      retryChannel: true,
+      cascadeEndpoint: false,
+      cooldownWeight: 0.2,
+      cooldownScope: 'channel_model',
+    };
+  }
+
   // Site content-moderation rejection: each upstream has its own keyword
   // rules, so another channel may accept the same body. Fail over instead of
   // terminating (same treatment as model_unsupported — a channel-local
@@ -625,22 +675,22 @@ export function classifyProxyFailure(context: SiteRuntimeFailureContext = {}): P
     };
   }
 
-  if (isUsageLimitRateLimitFailure(ctx) || status === 429) {
-    return {
-      class: 'rate_limit',
-      retryChannel: true,
-      cascadeEndpoint: false,
-      cooldownWeight: 1.8,
-      cooldownScope: 'credential',
-    };
-  }
-
   if (isQuotaOrCreditFailure(ctx)) {
     return {
       class: 'quota_or_credit',
       retryChannel: true,
       cascadeEndpoint: false,
       cooldownWeight: 2.2,
+      cooldownScope: 'credential',
+    };
+  }
+
+  if (isUsageLimitRateLimitFailure(ctx) || status === 429) {
+    return {
+      class: 'rate_limit',
+      retryChannel: true,
+      cascadeEndpoint: false,
+      cooldownWeight: 1.8,
       cooldownScope: 'credential',
     };
   }
@@ -842,8 +892,9 @@ export function classifyProxyFailure(context: SiteRuntimeFailureContext = {}): P
     }
     // Context overflow is classified at the TOP of classifyProxyFailure
     // (failover-aware when context-aware routing is enabled).
+    // Unknown 400s may be channel-local, but repeated hits are low-value failover.
     return {
-      class: 'request_validation',
+      class: 'ambiguous_client',
       retryChannel: true,
       cascadeEndpoint: false,
       cooldownWeight: 0.1,
@@ -919,6 +970,12 @@ export type ProxyFailureDisposition = ProxyFailureDecision & {
   incrementFailure: boolean;
   clearSticky: boolean;
   clearLastSuccess: boolean;
+  /**
+   * Wait + resend on the SAME channel once before failover. Only short-window
+   * capacity rejections set it: the channel is healthy, its minute bucket is
+   * full, and switching sites forfeits a working upstream for a few seconds.
+   */
+  retrySameChannelAfterWait?: boolean;
 };
 
 export function buildProxyFailureDisposition(
@@ -940,15 +997,20 @@ export function buildProxyFailureDisposition(
   // losing whatever prompt cache the original channel held.
   const clearSticky = incrementFailure
     && retryAction !== 'cascade_endpoint'
-    && decision.class !== 'timeout';
+    && decision.class !== 'timeout'
+    // Capacity, not death: waiting on the same channel must not release the
+    // session, or the retried conversation loses its prompt cache for nothing.
+    && decision.class !== 'minute_rate_limit';
   const clearLastSuccess = decision.class === 'credential_invalid'
-    || (retryAction === 'failover_channel' && incrementFailure);
+    || (retryAction === 'failover_channel' && incrementFailure
+      && decision.class !== 'minute_rate_limit');
   return {
     ...decision,
     retryAction,
     incrementFailure,
     clearSticky,
     clearLastSuccess,
+    ...(decision.class === 'minute_rate_limit' ? { retrySameChannelAfterWait: true } : {}),
   };
 }
 
@@ -975,6 +1037,9 @@ export function shouldAbortSameSiteEndpointForFailure(context: SiteRuntimeFailur
  */
 export function isLowValueFailoverFailureClass(failureClass: ProxyFailureClass): boolean {
   if (failureClass === 'waf_blocked') return false;
+  // A rate-limited channel is exactly the one another site can serve right now,
+  // so repeating it must not stop the cascade early.
+  if (failureClass === 'minute_rate_limit') return false;
   return failureClass === 'credential_invalid'
     || failureClass === 'model_unsupported'
     || failureClass === 'quota_or_credit'
@@ -996,6 +1061,14 @@ export function shouldExcludeSiteForRequestFailure(context: SiteRuntimeFailureCo
   // no channel and the client gets a 502 instead. Classify it as channel-scoped
   // and let the router move to the next channel of the same site.
   if (isEmptyContentFailureText(context.errorText)) return false;
+  // 对端 metapi 自报的首字超时（408 + `first byte timeout (Ns)`）是这一跳线路慢的证据，
+  // 不是站点检修：它会整站拉黑同站其它健康渠道，请求只剩低质站点（CAICMetapi 4 个渠道 94% 成功率，
+  // 命中一次 8s 地板后整站出局）。本机 60s 哨兵仍按站点级处理——那一站已经等满一个窗口。
+  if (isPeerReportedFirstByteTimeout(context.errorText)) return false;
+  // A full per-minute bucket is shared by the model's pool, so a sibling
+  // account on the same site is the one that CAN serve right now. Never drop the
+  // whole site for it: the sibling is the cheapest recovery we have.
+  if (classifyProxyFailure(context).class === 'minute_rate_limit') return false;
   const decision = classifyProxyFailure(context);
   if (decision.class === 'waf_blocked'
     || decision.class === 'credential_invalid'
