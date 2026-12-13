@@ -238,6 +238,11 @@ export function applyRuntimeSettings(settingsMap: Map<string, string>) {
     config.proxyChannelFailoverMaxAttempts = Math.max(1, Math.trunc(proxyChannelFailoverMaxAttempts));
   }
 
+  const proxyFirstByteWindowFloorSec = parseSettingFromMap<number>(settingsMap, 'proxy_first_byte_window_floor_sec');
+  if (typeof proxyFirstByteWindowFloorSec === 'number' && Number.isFinite(proxyFirstByteWindowFloorSec) && proxyFirstByteWindowFloorSec >= 0) {
+    config.proxyFirstByteWindowFloorSec = Math.max(0, Math.trunc(proxyFirstByteWindowFloorSec));
+  }
+
   const proxyRouteProbeRate = parseSettingFromMap<number>(settingsMap, 'proxy_route_probe_rate');
   if (typeof proxyRouteProbeRate === 'number' && Number.isFinite(proxyRouteProbeRate) && proxyRouteProbeRate >= 0 && proxyRouteProbeRate <= 1) {
     config.proxyRouteProbeRate = Math.min(1, Math.max(0, proxyRouteProbeRate));

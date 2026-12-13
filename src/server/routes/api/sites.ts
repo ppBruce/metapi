@@ -26,7 +26,10 @@ import {
 } from '../../contracts/siteRoutePayloads.js';
 import { normalizeSiteApiEndpointBaseUrl } from '../../services/siteApiEndpointService.js';
 import { analyzePrimarySiteUrl } from '../../../shared/sitePrimaryUrl.js';
-import { probeSiteModels } from '../../services/modelService.js';
+import {
+  isModelDisabledForSite,
+  loadSiteDisabledModelsIndex,
+} from '../../services/siteDisabledModels.js';
 import { rebuildRoutesBestEffort } from '../../services/routeRefreshWorkflow.js';
 import { invalidateAccountsSnapshot } from '../../services/accountsOverviewService.js';
 
@@ -59,10 +62,6 @@ import {
   normalizeBrandIconRequest,
   resolveFaviconSite,
 } from '../../services/iconProxyService.js';
-
-function sseWrite(raw: import('http').ServerResponse, event: string, data: unknown) {
-  try { raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* ignore */ }
-}
 
 function normalizeSiteStatus(input: unknown): 'active' | 'disabled' | null {
   if (input === undefined || input === null) return null;
@@ -156,7 +155,6 @@ type SiteApiEndpointInputRow = {
 };
 type SiteSelectRow = typeof schema.sites.$inferSelect;
 type SiteIdentityRow = Pick<SiteSelectRow, 'id' | 'url' | 'platform'>;
-type SiteModelNameRow = { modelName: string };
 
 function normalizeSiteApiEndpointBoolean(input: unknown): boolean | null {
   return normalizePinnedFlag(input);
@@ -1032,14 +1030,6 @@ export async function sitesRoutes(app: FastifyInstance) {
     if (body.sortOrder !== undefined) updates.sortOrder = normalizedSortOrder;
     if (body.globalWeight !== undefined) updates.globalWeight = normalizedGlobalWeight;
     const weightChanged = body.globalWeight !== undefined;
-    const anyBody = body as Record<string, unknown>;
-    if (anyBody.postRefreshProbeEnabled !== undefined) updates.postRefreshProbeEnabled = anyBody.postRefreshProbeEnabled === true || anyBody.postRefreshProbeEnabled === 1;
-    if (anyBody.postRefreshProbeModel !== undefined) updates.postRefreshProbeModel = String(anyBody.postRefreshProbeModel || '').trim();
-    if (anyBody.postRefreshProbeScope !== undefined) updates.postRefreshProbeScope = anyBody.postRefreshProbeScope === 'all' ? 'all' : 'single';
-    if (anyBody.postRefreshProbeLatencyThresholdMs !== undefined) {
-      const ms = Number(anyBody.postRefreshProbeLatencyThresholdMs);
-      updates.postRefreshProbeLatencyThresholdMs = Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : 0;
-    }
     updates.updatedAt = new Date().toISOString();
     try {
       await db.transaction(async (tx: typeof db) => {
@@ -1224,7 +1214,10 @@ export async function sitesRoutes(app: FastifyInstance) {
     }
 
     // Get models from model_availability (account-level)
-    const accountModels = await db.select({ modelName: schema.modelAvailability.modelName })
+    const accountModels = await db.select({
+      accountId: schema.modelAvailability.accountId,
+      modelName: schema.modelAvailability.modelName,
+    })
       .from(schema.modelAvailability)
       .innerJoin(schema.accounts, eq(schema.modelAvailability.accountId, schema.accounts.id))
       .where(
@@ -1233,10 +1226,13 @@ export async function sitesRoutes(app: FastifyInstance) {
           eq(schema.modelAvailability.available, true),
         ),
       )
-      .all() as SiteModelNameRow[];
+      .all() as Array<{ accountId: number; modelName: string }>;
 
     // Get models from token_model_availability (token-level)
-    const tokenModels = await db.select({ modelName: schema.tokenModelAvailability.modelName })
+    const tokenModels = await db.select({
+      accountId: schema.accounts.id,
+      modelName: schema.tokenModelAvailability.modelName,
+    })
       .from(schema.tokenModelAvailability)
       .innerJoin(schema.accountTokens, eq(schema.tokenModelAvailability.tokenId, schema.accountTokens.id))
       .innerJoin(schema.accounts, eq(schema.accountTokens.accountId, schema.accounts.id))
@@ -1246,76 +1242,22 @@ export async function sitesRoutes(app: FastifyInstance) {
           eq(schema.tokenModelAvailability.available, true),
         ),
       )
-      .all() as SiteModelNameRow[];
+      .all() as Array<{ accountId: number; modelName: string }>;
 
-    const models = Array.from(new Set([
-      ...accountModels.map((r) => r.modelName.trim()),
-      ...tokenModels.map((r) => r.modelName.trim()),
-    ])).filter((m) => m.length > 0).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    // The availability flags only record what upstream last advertised. A model
+    // can be advertised and still be disabled for this key (probe verdict,
+    // operator choice, policy), and the disable list is the authority on "not
+    // usable" — so filter by it here. Without this the panel kept listing every
+    // model right after a probe had disabled most of them.
+    const disabledModelsIndex = await loadSiteDisabledModelsIndex();
+    const models = Array.from(new Set(
+      [...accountModels, ...tokenModels]
+        .filter((row) => !isModelDisabledForSite(disabledModelsIndex, id, row.modelName, row.accountId))
+        .map((row) => String(row.modelName || '').trim()),
+    )).filter((m) => m.length > 0).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 
     return { siteId: id, models };
   });
-
-  // Manually probe site models now (one-shot JSON)
-  app.post<{ Params: { id: string }; Body: unknown }>('/api/sites/:id/probe-now', async (request, reply) => {
-    const id = parseInt(request.params.id);
-    if (Number.isNaN(id)) {
-      return reply.code(400).send({ error: 'Invalid site id' });
-    }
-    const body = request.body as Record<string, unknown> | null;
-    const scope = body?.scope === 'all' ? 'all' : body?.scope === 'single' ? 'single' : undefined;
-    const modelName = typeof body?.modelName === 'string' ? body.modelName.trim() : undefined;
-    const parsedThresholdBody = Number(body?.latencyThresholdMs ?? 0);
-    const latencyThresholdMsBody = Number.isFinite(parsedThresholdBody) && parsedThresholdBody > 0 ? Math.trunc(parsedThresholdBody) : undefined;
-    const result = await probeSiteModels(id, { scope, modelName, latencyThresholdMs: latencyThresholdMsBody });
-    if (!result.success) {
-      return reply.code(422).send({ error: result.error });
-    }
-    return result;
-  });
-
-  // Streaming probe via SSE
-  app.get<{ Params: { id: string }; Querystring: { scope?: string; modelName?: string; latencyThresholdMs?: string } }>(
-    '/api/sites/:id/probe-stream',
-    async (request, reply) => {
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-      });
-
-      const id = parseInt(request.params.id);
-      if (Number.isNaN(id)) {
-        sseWrite(reply.raw, 'error', { message: 'Invalid site id' });
-        reply.raw.end();
-        return;
-      }
-
-      const q = request.query;
-      const scope = q.scope === 'all' ? 'all' : q.scope === 'single' ? 'single' : undefined;
-      const modelName = q.modelName?.trim() || undefined;
-      const parsedThreshold = parseInt(q.latencyThresholdMs ?? '', 10);
-      const latencyThresholdMs = Number.isFinite(parsedThreshold) && parsedThreshold > 0 ? parsedThreshold : undefined;
-
-      // Propagate client disconnect to the probe worker pool
-      const probeAbort = new AbortController();
-      reply.raw.on('close', () => probeAbort.abort());
-
-      try {
-        const result = await probeSiteModels(id, { scope, modelName, latencyThresholdMs, signal: probeAbort.signal }, (ev) => {
-          sseWrite(reply.raw, ev.type, ev);
-        });
-        if (!probeAbort.signal.aborted) {
-          sseWrite(reply.raw, 'complete', result);
-        }
-      } catch (err) {
-        const errMessage = err instanceof Error ? err.message : String(err);
-        sseWrite(reply.raw, 'error', { message: errMessage || '探测失败' });
-      }
-      reply.raw.end();
-    },
-  );
 
   // Detect platform for a URL
   app.post<{ Body: unknown }>('/api/sites/detect', async (request, reply) => {

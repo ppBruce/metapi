@@ -12,7 +12,6 @@ import {
 } from './accountTokenService.js';
 import {resolveProxyUrlFromExtraConfig, requiresManagedAccountTokens, resolvePlatformUserId, supportsDirectAccountRoutingConnection} from './accountExtraConfig.js';
 import { invalidateTokenRouterCache } from './tokenRouter.js';
-import { config, resolveModelAvailabilityProbeTimeoutMs } from '../config.js';
 import { setAccountRuntimeHealth } from './accountHealthService.js';
 import { clearAllRouteDecisionSnapshots } from './routeDecisionSnapshotStore.js';
 import { rebuildAllPatternRouteChannels } from './patternRouteChannelSyncService.js';
@@ -21,13 +20,13 @@ import {
   recordSiteApiEndpointSuccessByBaseUrl,
   requireSiteApiBaseUrl,
 } from './siteApiEndpointService.js';
-import { probeRuntimeModel, type RuntimeModelProbeStatus } from './runtimeModelProbe.js';
 import { canonicalizeModelName } from '../shared/modelCanonicalization.js';
 import { canonicalRouteAlias, collectGroupNameOwners, resolveExposedRouteName } from '../shared/routeGroupName.js';
 import { isCodexGatedPlatform } from '../shared/codexGatedPlatforms.js';
 import {
   isModelDisabledForSite,
   loadSiteDisabledModelsIndex,
+  pruneStaleDisabledModelsForAccount,
 } from './siteDisabledModels.js';
 
 const API_TOKEN_DISCOVERY_TIMEOUT_MS = 8_000;
@@ -102,17 +101,6 @@ export type ModelRefreshSuccessResult = {
   tokenScanned: number;
   discoveredByCredential: boolean;
   discoveredApiToken: boolean;
-  postProbeResult?: {
-    scope: 'single' | 'all';
-    probed: number;
-    unsupported: number;
-    inconclusive: number;
-    details: Array<{
-      modelName: string;
-      status: RuntimeModelProbeStatus;
-      latencyMs: number | null;
-    }>;
-  };
 };
 
 export type ModelRefreshResult =
@@ -275,7 +263,6 @@ function buildSuccessfulRefreshResult(input: {
   tokenScanned: number;
   discoveredByCredential: boolean;
   discoveredApiToken: boolean;
-  postProbeResult?: ModelRefreshSuccessResult['postProbeResult'];
 }): ModelRefreshSuccessResult {
   return {
     accountId: input.accountId,
@@ -288,281 +275,9 @@ function buildSuccessfulRefreshResult(input: {
     tokenScanned: input.tokenScanned,
     discoveredByCredential: input.discoveredByCredential,
     discoveredApiToken: input.discoveredApiToken,
-    postProbeResult: input.postProbeResult,
   };
 }
 
-export type ProbeSiteModelsResult = {
-  success: boolean;
-  error?: string;
-  scope: 'single' | 'all';
-  probed: number;
-  unsupported: number;
-  inconclusive: number;
-  details: Array<{ modelName: string; status: RuntimeModelProbeStatus; latencyMs: number | null; reason?: string }>;
-};
-
-export type ProbeSiteModelsProgress =
-  | { type: 'start'; scope: 'single' | 'all'; modelsCount: number; modelsToProbe: string[] }
-  | { type: 'model'; modelName: string; status: RuntimeModelProbeStatus; latencyMs: number | null; latencyExceeded?: true; reason?: string }
-  | { type: 'action'; modelName: string; action: 'disabled' };
-
-export async function probeSiteModels(
-  siteId: number,
-  options?: { scope?: 'single' | 'all'; modelName?: string; concurrency?: number; latencyThresholdMs?: number; signal?: AbortSignal },
-  onProgress?: (event: ProbeSiteModelsProgress) => void,
-): Promise<ProbeSiteModelsResult> {
-  const empty = (scope: 'single' | 'all', error: string): ProbeSiteModelsResult =>
-    ({ success: false, error, scope, probed: 0, unsupported: 0, inconclusive: 0, details: [] });
-
-  const site = await db.select().from(schema.sites).where(eq(schema.sites.id, siteId)).get();
-  if (!site) return empty('single', '站点不存在');
-
-  const account = await db.select().from(schema.accounts)
-    .where(and(eq(schema.accounts.siteId, siteId), eq(schema.accounts.status, 'active')))
-    .get();
-  if (!account) return empty('single', '该站点没有可用的活跃账号');
-
-  const modelRows = await db.select({ modelName: schema.modelAvailability.modelName })
-    .from(schema.modelAvailability)
-    .where(and(
-      eq(schema.modelAvailability.accountId, account.id),
-      eq(schema.modelAvailability.available, true),
-    ))
-    .all();
-
-  const scope = options?.scope ?? (options?.modelName !== undefined
-    ? 'single'
-    : site.postRefreshProbeScope === 'all' ? 'all' : 'single');
-  const availableModels = modelRows.map((r: any) => r.modelName.trim()).filter((m: any) => m.length > 0);
-  if (availableModels.length === 0) {
-    return empty(scope, '该站点暂无已发现模型，请先刷新模型列表');
-  }
-
-  let modelsToProbe: string[];
-  if (scope === 'all') {
-    modelsToProbe = availableModels;
-  } else {
-    const configModel = ((options?.modelName ?? site.postRefreshProbeModel) || '').trim().toLowerCase();
-    if (options?.modelName !== undefined && !configModel) {
-      return empty(scope, 'modelName 必须是非空模型名称');
-    }
-    const found = configModel
-      ? availableModels.find((m: any) => m.toLowerCase() === configModel)
-      : availableModels[0];
-    if (options?.modelName?.trim() && !found) {
-      return empty(scope, `指定模型 "${options.modelName.trim()}" 不在该站点已发现的可用模型列表中，请先刷新模型列表`);
-    }
-    modelsToProbe = [found ?? availableModels[0]];
-  }
-
-  onProgress?.({ type: 'start', scope, modelsCount: modelsToProbe.length, modelsToProbe });
-
-  // Probe models concurrently, limited by the caller-provided concurrency
-  const concurrency = Math.max(1, options?.concurrency ?? 10);
-  const detailsMap = new Map<string, { modelName: string; status: RuntimeModelProbeStatus; latencyMs: number | null; reason?: string }>();
-
-  let cursor = 0;
-  async function worker() {
-    while (cursor < modelsToProbe.length) {
-      if (options?.signal?.aborted) break;
-      const modelName = modelsToProbe[cursor++];
-      try {
-        const result = await probeRuntimeModel({
-          site, account, modelName, timeoutMs: resolveModelAvailabilityProbeTimeoutMs(),
-        });
-        const threshold = options?.latencyThresholdMs ?? 0;
-        const latencyExceeded = (
-          result.status === 'supported'
-          && threshold > 0
-          && result.latencyMs != null
-          && result.latencyMs > threshold
-        );
-        const effectiveStatus: RuntimeModelProbeStatus = latencyExceeded ? 'unsupported' : result.status;
-        const effectiveReason = latencyExceeded
-          ? `响应延迟 ${result.latencyMs}ms 超过阈值 ${threshold}ms`
-          : result.reason;
-        detailsMap.set(modelName, { modelName, status: effectiveStatus, latencyMs: result.latencyMs, reason: effectiveReason });
-        onProgress?.(latencyExceeded
-          ? { type: 'model', modelName, status: effectiveStatus, latencyMs: result.latencyMs, latencyExceeded: true, reason: effectiveReason }
-          : { type: 'model', modelName, status: effectiveStatus, latencyMs: result.latencyMs, reason: effectiveReason },
-        );
-      } catch (err) {
-        const errReason = err instanceof Error ? err.message : '探测异常';
-        console.warn(`[probe-site-now] probe failed for site ${siteId} model ${modelName}`, err);
-        detailsMap.set(modelName, { modelName, status: 'inconclusive', latencyMs: null, reason: errReason });
-        onProgress?.({ type: 'model', modelName, status: 'inconclusive', latencyMs: null, reason: errReason });
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, modelsToProbe.length) }, worker));
-
-  // Restore original model order for the final details list
-  const details = modelsToProbe.map((m) => detailsMap.get(m)!);
-
-  // Only a definite 'unsupported' verdict may disable a model. 'inconclusive'
-  // means the probe reached no conclusion (timeout / transport error), so
-  // treating it as unsupported would let a single transient failure write a
-  // permanent site_disabled_models row — there is no automatic recovery path.
-  const unsupportedModels = details.filter((d) => d.status === 'unsupported').map((d) => d.modelName);
-  const inconclusiveModels = details.filter((d) => d.status === 'inconclusive').map((d) => d.modelName);
-  if (unsupportedModels.length > 0) {
-    const checkedAt = new Date().toISOString();
-    // Two statements for the whole batch instead of two per model: on SQLite each
-    // statement is its own commit, so a site with hundreds of dead models paid
-    // hundreds of round-trips (and fsyncs) here.
-    await db.update(schema.modelAvailability)
-      .set({ available: false, checkedAt })
-      .where(and(
-        eq(schema.modelAvailability.accountId, account.id),
-        inArray(schema.modelAvailability.modelName, unsupportedModels),
-      ))
-      .run();
-    await db.insert(schema.siteDisabledModels)
-      .values(unsupportedModels.map((modelName) => ({ siteId, accountId: account.id, modelName })))
-      .onConflictDoNothing()
-      .run();
-    for (const modelName of unsupportedModels) {
-      onProgress?.({ type: 'action', modelName, action: 'disabled' });
-    }
-    const reason = unsupportedModels.length === 1
-      ? `手动探测失败：模型 ${unsupportedModels[0]} 不可用`
-      : `手动探测失败：${unsupportedModels.length} 个模型不可用（${unsupportedModels.slice(0, 3).join('、')}${unsupportedModels.length > 3 ? '…' : ''}）`;
-    await setAccountRuntimeHealth(account.id, { state: 'unhealthy', reason, source: 'manual-probe', checkedAt });
-    rebuildTokenRoutesFromAvailability().catch((err) => {
-      console.warn('[probe-site-now] route rebuild failed', err);
-    });
-  }
-
-  // A successful probe is positive proof the upstream is reachable: refresh the
-  // connectivity mark, otherwise a stale `connectivity = false` (soft-avoided by
-  // the router) is never contradicted — probes only bumped checkedAt, which kept
-  // the negative mark "fresh" so its TTL never expired.
-  const supportedModels = details.filter((d) => d.status === 'supported').map((d) => d.modelName);
-  if (supportedModels.length > 0) {
-    await db.update(schema.modelAvailability)
-      .set({ available: true, connectivity: true, checkedAt: new Date().toISOString() })
-      .where(and(
-        eq(schema.modelAvailability.accountId, account.id),
-        inArray(schema.modelAvailability.modelName, supportedModels),
-      ))
-      .run();
-  }
-
-  return {
-    success: true,
-    scope,
-    probed: details.length,
-    unsupported: unsupportedModels.length,
-    inconclusive: inconclusiveModels.length,
-    details,
-  };
-}
-
-async function runPostRefreshProbeIfEnabled(params: {
-  account: typeof schema.accounts.$inferSelect;
-  site: typeof schema.sites.$inferSelect;
-  discoveredModels: string[];
-}): Promise<ModelRefreshSuccessResult['postProbeResult']> {
-  if (!config.modelAvailabilityProbeAllow || !config.modelAvailabilityProbeEnabled) return undefined;
-  if (!params.site.postRefreshProbeEnabled) return undefined;
-  if (params.discoveredModels.length === 0) return undefined;
-
-  const scope = (params.site.postRefreshProbeScope === 'all' ? 'all' : 'single') as 'single' | 'all';
-
-  // Determine which models to probe
-  let modelsToProbe: string[];
-  if (scope === 'all') {
-    modelsToProbe = params.discoveredModels;
-  } else {
-    const configModel = (params.site.postRefreshProbeModel || '').trim().toLowerCase();
-    const found = configModel
-      ? (params.discoveredModels.find((m) => m.toLowerCase() === configModel) ?? params.discoveredModels[0])
-      : params.discoveredModels[0];
-    modelsToProbe = [found];
-  }
-
-  // runPostRefreshProbeIfEnabled: apply latency threshold from site config
-  const threshold = params.site.postRefreshProbeLatencyThresholdMs ?? 0;
-  // Probe each model sequentially
-  const details: Array<{ modelName: string; status: RuntimeModelProbeStatus; latencyMs: number | null }> = [];
-  for (const modelName of modelsToProbe) {
-    try {
-      const result = await probeRuntimeModel({
-        site: params.site,
-        account: params.account,
-        modelName,
-        timeoutMs: resolveModelAvailabilityProbeTimeoutMs(),
-      });
-      const latencyExceeded = (
-        result.status === 'supported'
-        && threshold > 0
-        && result.latencyMs != null
-        && result.latencyMs > threshold
-      );
-      const effectiveStatus: RuntimeModelProbeStatus = latencyExceeded ? 'unsupported' : result.status;
-      details.push({ modelName, status: effectiveStatus, latencyMs: result.latencyMs });
-    } catch (err) {
-      console.warn(`[post-refresh-probe] probe failed for account ${params.account.id} model ${modelName}`, err);
-      details.push({ modelName, status: 'inconclusive', latencyMs: null });
-    }
-  }
-
-  // Handle unsupported models. 'inconclusive' is deliberately excluded: it is
-  // an unfinished probe, not a verdict, and must not disable anything.
-  const unsupportedModels = details.filter((d) => d.status === 'unsupported').map((d) => d.modelName);
-  const inconclusiveModels = details.filter((d) => d.status === 'inconclusive').map((d) => d.modelName);
-  if (unsupportedModels.length > 0) {
-    const checkedAt = new Date().toISOString();
-    // Batched for the same reason as the manual-probe path above.
-    await db.update(schema.modelAvailability)
-      .set({ available: false, checkedAt })
-      .where(and(
-        eq(schema.modelAvailability.accountId, params.account.id),
-        inArray(schema.modelAvailability.modelName, unsupportedModels),
-      ))
-      .run();
-    await db.insert(schema.siteDisabledModels)
-      .values(unsupportedModels.map((modelName) => ({ siteId: params.site.id, accountId: params.account.id, modelName })))
-      .onConflictDoNothing()
-      .run();
-    // Update account health
-    const reason = unsupportedModels.length === 1
-      ? `刷新后探测失败：模型 ${unsupportedModels[0]} 不可用`
-      : `刷新后探测失败：${unsupportedModels.length} 个模型不可用（${unsupportedModels.slice(0, 3).join('、')}${unsupportedModels.length > 3 ? '…' : ''}）`;
-    await setAccountRuntimeHealth(params.account.id, {
-      state: 'unhealthy',
-      reason,
-      source: 'post-refresh-probe',
-      checkedAt,
-    });
-    // Single route rebuild for all changes
-    rebuildTokenRoutesFromAvailability().catch((err) => {
-      console.warn('[post-refresh-probe] route rebuild failed', err);
-    });
-  }
-
-  // Same positive-proof refresh as the manual-probe path: a supported verdict
-  // clears a stale `connectivity = false` instead of letting it ride on TTL.
-  const supportedModels = details.filter((d) => d.status === 'supported').map((d) => d.modelName);
-  if (supportedModels.length > 0) {
-    await db.update(schema.modelAvailability)
-      .set({ available: true, connectivity: true, checkedAt: new Date().toISOString() })
-      .where(and(
-        eq(schema.modelAvailability.accountId, params.account.id),
-        inArray(schema.modelAvailability.modelName, supportedModels),
-      ))
-      .run();
-  }
-
-  return {
-    scope,
-    probed: details.length,
-    unsupported: unsupportedModels.length,
-    inconclusive: inconclusiveModels.length,
-    details,
-  };
-}
 
 // Per-account in-flight guard: concurrent refreshes of the same account
 // (manual UI refresh + proxy-triggered full refresh) race on
@@ -690,7 +405,9 @@ async function doRefreshModelsForAccount(
   };
 
   // Collect manual model names so discovered models that collide are skipped (unique index).
-  const manualModelNames = new Set(
+  // Typed explicitly: drizzle's `.all()` widens the row type, and the set is also
+  // handed to the stale-disable pruning below, which needs `Iterable<string>`.
+  const manualModelNames = new Set<string>(
     (await db.select({ modelName: schema.modelAvailability.modelName })
       .from(schema.modelAvailability)
       .where(and(
@@ -919,7 +636,9 @@ async function doRefreshModelsForAccount(
 
   // Last resort: managed-token discovery produced nothing (masked keys / network).
   // Fall back to session models so the account is not left empty.
+  let usedSessionFallbackForManagedTokens = false;
   if (preferManagedTokenDiscovery && accountModels.size === 0) {
+    usedSessionFallbackForManagedTokens = true;
     await discoverModelsWithCredential(account.accessToken);
   }
 
@@ -969,6 +688,34 @@ async function doRefreshModelsForAccount(
     ).onConflictDoNothing().run();
   }
 
+  // Drop disabled-model rows whose model no longer exists upstream, so a model
+  // that reappears is not silently blocked by a stale disable.
+  //
+  // Only when the picture is trustworthy: every credential we tried answered
+  // (failureMessages empty) and we did not have to fall back to the account
+  // session list. A partial list would re-enable models that are merely
+  // temporarily invisible, and a re-enabled model is a billable surprise.
+  if (failureMessages.length === 0 && !usedSessionFallbackForManagedTokens) {
+    try {
+      const pruned = await pruneStaleDisabledModelsForAccount({
+        siteId: site.id,
+        accountId: account.id,
+        discoveredModelNames: accountModels.values(),
+        manualModelNames,
+      });
+      if (pruned > 0) {
+        console.info(`[model-refresh] pruned ${pruned} stale disabled model(s)`, account.id);
+      }
+    } catch (err) {
+      // Cleanup is best-effort: never fail a successful refresh over it.
+      console.warn(
+        '[model-refresh] prune stale disabled models failed',
+        account.id,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
   await setAccountRuntimeHealth(account.id, {
     state: 'healthy',
     reason: '模型探测成功',
@@ -978,11 +725,6 @@ async function doRefreshModelsForAccount(
   await recordSiteApiEndpointSuccessByBaseUrl(site.id, aiBaseUrl, checkedAt);
 
   const modelsPreview = Array.from(accountModels.values()).slice(0, 10);
-  const standardPostProbeResult = await runPostRefreshProbeIfEnabled({
-    account,
-    site,
-    discoveredModels: Array.from(accountModels.values()),
-  });
   return buildSuccessfulRefreshResult({
     accountId,
     modelCount: accountModels.size,
@@ -990,7 +732,6 @@ async function doRefreshModelsForAccount(
     tokenScanned: scannedTokenCount,
     discoveredByCredential,
     discoveredApiToken: !!discoveredApiToken,
-    postProbeResult: standardPostProbeResult,
   });
 }
 

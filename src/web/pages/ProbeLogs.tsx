@@ -241,9 +241,9 @@ export default function ProbeLogs() {
     try {
       const settings = await api.updateRuntimeSettings({ modelAvailabilityProbeEnabled: nextEnabled });
       setProbeEnabled(!!settings.modelAvailabilityProbeEnabled);
-      toast.success(nextEnabled ? '测活已开启' : '测活已停止');
+      toast.success(nextEnabled ? tr('测活已开启') : tr('测活已停止'));
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新测活状态失败');
+      toast.error(error instanceof Error ? error.message : tr('更新测活状态失败'));
     } finally {
       setProbeToggleLoading(false);
     }

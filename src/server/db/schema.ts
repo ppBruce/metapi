@@ -69,6 +69,9 @@ export const sites = sqliteTable('sites', {
   sortOrder: integer('sort_order').default(0),
   globalWeight: real('global_weight').default(1),
   apiKey: siteApiKeyText('api_key'),
+  // 已废弃（2026-12-01）：曾用于「刷新后自动测试请求」——每次发现模型后自动探测并禁用。
+  // 该链路与 channelRecoveryProbeService 的冷却恢复探测重复且无节流、误判即禁用，
+  // 逻辑与前端入口已移除；列保留以免破坏备份/迁移兼容，代码不再读写。
   postRefreshProbeEnabled: integer('post_refresh_probe_enabled', { mode: 'boolean' }).default(false),
   postRefreshProbeModel: text('post_refresh_probe_model').default(''),
   postRefreshProbeScope: text('post_refresh_probe_scope').default('single'),
@@ -122,6 +125,10 @@ export const siteModelContext = sqliteTable('site_model_context', {
   modelName: text('model_name').notNull(),
   modelNameRaw: text('model_name_raw'),
   contextLimit: integer('context_limit'),
+  // Per-conversation turn cap this site×model enforces (learned from an
+  // upstream "reached N model turns" rejection). Same capability store as the
+  // context window: unknown never excludes, a learned value does.
+  conversationTurnLimit: integer('conversation_turn_limit'),
   source: text('source').notNull().default('error'),
   observedMaxPrompt: integer('observed_max_prompt'),
   note: text('note'),

@@ -29,7 +29,16 @@ import { proxyChannelCoordinator } from '../../services/proxyChannelCoordinator.
 import { recordPerformanceShadowSample, recordPerformanceShadowAttempt } from '../../services/performanceShadow.js';
 import { parseUpstreamRetryHint } from '../../services/upstreamRetryAfter.js';
 import { parseLocalFirstByteTimeoutBudgetMs } from '../firstByteTimeout.js';
-import { observeContextOverflowFailure, observeSuccessfulPromptUsage } from '../../services/siteContextCapabilityService.js';
+import {
+  lookupSiteConversationTurnLimit,
+  observeContextOverflowFailure,
+  observeConversationTurnCapFailure,
+  observeSuccessfulPromptUsage,
+} from '../../services/siteContextCapabilityService.js';
+import {
+  selectChannelSkippingCappedConversation,
+  type ConversationCapLookup,
+} from '../conversationCapSelection.js';
 import { selectProxyChannelForAttempt } from '../channelSelection.js';
 
 type SelectedChannel = Awaited<ReturnType<typeof tokenRouter.selectChannel>>;
@@ -101,6 +110,18 @@ type SurfaceResolvedUsageSummary = {
   usageSource: 'upstream' | 'self-log' | 'unknown';
 };
 
+function lookupChannelConversationCap(
+  selected: SelectedChannel,
+  requestedModel: string,
+): ConversationCapLookup | null {
+  if (!selected) return null;
+  const known = lookupSiteConversationTurnLimit(selected.site.id, [
+    selected.channel.sourceModel,
+    requestedModel,
+  ]);
+  return known ? { cap: known.cap, matchedName: known.matchedName } : null;
+}
+
 export async function selectSurfaceChannelForAttempt(input: {
   requestedModel: string;
   downstreamPolicy: DownstreamRoutingPolicy;
@@ -111,8 +132,28 @@ export async function selectSurfaceChannelForAttempt(input: {
   downstreamApiKeyId?: number | null;
   /** Request's estimated context requirement (input + output budget + margin). */
   requiredContextTokens?: number;
+  /** Assistant replies this request already carries (conversation length). */
+  requiredTurns?: number;
 }): Promise<SelectedChannel> {
-  return await selectProxyChannelForAttempt(input);
+  const requiredTurns = Math.trunc(Number(input.requiredTurns) || 0);
+  if (requiredTurns <= 0) return await selectProxyChannelForAttempt(input);
+  // A site whose learned per-conversation turn cap this request has already
+  // reached answers every further request with the same terminal 4xx, so
+  // asking it again is pure waste. Unknown caps never skip (fail-open): the
+  // first rejection teaches the value and the next request skips that site
+  // from the start. Bounded, and a fully-capped pool falls back to the
+  // historical choice instead of inventing a new failure mode.
+  return await selectChannelSkippingCappedConversation<SelectedChannel>({
+    requestedModel: input.requestedModel,
+    excludeChannelIds: input.excludeChannelIds,
+    requiredTurns,
+    select: (excludeChannelIds) => (
+      excludeChannelIds === input.excludeChannelIds
+        ? selectProxyChannelForAttempt(input)
+        : selectProxyChannelForAttempt({ ...input, excludeChannelIds })
+    ),
+    lookupCap: (selected, requestedModel) => lookupChannelConversationCap(selected, requestedModel),
+  });
 }
 
 export function buildSurfaceStickySessionKey(input: {
@@ -517,7 +558,7 @@ export async function recordSurfaceSuccess(input: {
     key: {
       routeId: input.selected.channel.routeId,
       siteId: input.selected.site.id,
-      modelName: input.modelName,
+      modelName: input.requestedModel,
       isStream: input.isStream === true,
     },
     latencyMs: input.latencyMs,
@@ -531,7 +572,7 @@ export async function recordSurfaceSuccess(input: {
     key: {
       routeId: input.selected.channel.routeId,
       siteId: input.selected.site.id,
-      modelName: input.modelName,
+      modelName: input.requestedModel,
       isStream: input.isStream === true,
     },
     outcome: 'success',
@@ -738,6 +779,7 @@ export function createSurfaceFailureToolkit(input: {
           cacheReadTokens: 0,
           cacheCreationTokens: 0,
           promptTokensIncludeCache: null,
+          reasoningTokens: 0,
         },
         resolvedUsage: {
           promptTokens,
@@ -870,6 +912,12 @@ export function createSurfaceFailureToolkit(input: {
         status: args.status,
         errorText: rawErrText,
       }));
+      runBestEffort('observe conversation turn cap', () => observeConversationTurnCapFailure({
+        siteId: args.selected.site.id,
+        modelName: args.modelName,
+        status: args.status,
+        errorText: rawErrText,
+      }));
       if (disposition.incrementFailure) {
         const retryAfterMs = parseUpstreamRetryHint(args.upstreamHeaders).retryAfterMs;
         await tokenRouter.recordFailure(args.selected.channel.id, {
@@ -959,6 +1007,12 @@ export function createSurfaceFailureToolkit(input: {
         modelName: args.modelName,
       });
       runBestEffort('observe context overflow', () => observeContextOverflowFailure({
+        siteId: args.selected.site.id,
+        modelName: args.modelName,
+        status: args.failure.status,
+        errorText: args.failure.reason,
+      }));
+      runBestEffort('observe conversation turn cap', () => observeConversationTurnCapFailure({
         siteId: args.selected.site.id,
         modelName: args.modelName,
         status: args.failure.status,

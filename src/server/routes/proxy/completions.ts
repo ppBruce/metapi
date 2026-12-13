@@ -1,7 +1,7 @@
 ﻿import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { fetch } from 'undici';
 import { config, resolveProxyStreamIdleTimeoutMs } from '../../config.js';
-import { resolveRequestContextRequirement } from '../../shared/requestContextEstimate.js';
+import { countAssistantTurns, resolveRequestContextRequirement } from '../../shared/requestContextEstimate.js';
 import { tokenRouter } from '../../services/tokenRouter.js';
 import { reportProxyAllFailed, reportTokenExpired } from '../../services/alertService.js';
 import { isTokenExpiredError } from '../../services/alertRules.js';
@@ -21,13 +21,13 @@ import { detectDownstreamClientContext, type DownstreamClientContext } from '../
 import { MAX_JSON_UPSTREAM_BODY_TEXT_CHARS, readRuntimeResponseText } from '../../proxy-core/executors/types.js';
 import { wireReplyGoneAbortSignal } from '../../proxy-core/surfaces/sharedSurface.js';
 import { insertProxyLog } from '../../services/proxyLogStore.js';
-import { createRequestTraceId } from '../../services/requestTraceId.js';
+import { setRequestTraceIdHeader, resolveRequestTraceId } from '../../services/requestTraceId.js';
 import { fetchWithObservedFirstByte, getObservedResponseMeta } from '../../proxy-core/firstByteTimeout.js';
 import { isDownstreamReplyGone } from '../../proxy-core/replySafety.js';
 import { getProxyMaxChannelRetries } from '../../services/proxyChannelRetry.js';
 import { runWithSiteApiEndpointPool, SiteApiEndpointRequestError } from '../../services/siteApiEndpointService.js';
 import {
-  buildForcedChannelUnavailableMessage,
+  resolveNoChannelFailure,
   canRetryChannelSelection,
   getTesterForcedChannelId,
   resolveProxyFailoverLimits,
@@ -53,6 +53,10 @@ export async function completionsProxyRoute(app: FastifyInstance) {
       defaultOutputTokens: config.contextRoutingDefaultOutputTokens,
       marginPct: config.contextRoutingMarginPct,
     });
+  // Conversation length this request already carries: a site whose
+  // learned turn cap is reached answers with a terminal 4xx, so routing
+  // skips it up front (same capability store as the context window).
+  const conversationTurns = countAssistantTurns(body);
     const downstreamPath = '/v1/completions';
     const clientContext = detectDownstreamClientContext({
       downstreamPath,
@@ -62,7 +66,8 @@ export async function completionsProxyRoute(app: FastifyInstance) {
 
     const isStream = body.stream === true;
     const firstByteTimeoutMs = Math.max(0, Math.trunc((config.proxyFirstByteTimeoutSec || 0) * 1000));
-    const requestTraceId = createRequestTraceId();
+    const requestTraceId = resolveRequestTraceId(request.headers);
+    setRequestTraceIdHeader(reply, requestTraceId);
     let maxRetries = getProxyMaxChannelRetries();
     let failoverBudgetMs = 0;
     try {
@@ -89,17 +94,23 @@ export async function completionsProxyRoute(app: FastifyInstance) {
         retryCount,
         forcedChannelId,
         requiredContextTokens: contextRequirement.requiredTokens,
+        ...(conversationTurns > 0 ? { requiredTurns: conversationTurns } : {}),
       });
 
       if (!selected) {
-        const noChannelMessage = buildForcedChannelUnavailableMessage(forcedChannelId);
-        await reportProxyAllFailed({
-          model: requestedModel,
-          reason: forcedChannelId ? noChannelMessage : 'No available channels after retries',
+        const noChannel = await resolveNoChannelFailure({
+          requestedModel,
+          downstreamPolicy,
+          retryCount,
+          forcedChannelId,
         });
-        return reply.code(503).send({
-          error: { message: noChannelMessage, type: 'server_error' },
-        });
+        if (noChannel.reportAllFailed) {
+          await reportProxyAllFailed({
+            model: requestedModel,
+            reason: forcedChannelId ? noChannel.payload.error.message : 'No available channels after retries',
+          });
+        }
+        return reply.code(noChannel.status).send(noChannel.payload);
       }
 
       excludeChannelIds.push(selected.channel.id);
@@ -162,6 +173,7 @@ export async function completionsProxyRoute(app: FastifyInstance) {
             cacheReadTokens: 0,
             cacheCreationTokens: 0,
             promptTokensIncludeCache: null,
+            reasoningTokens: 0,
           };
           let sseBuffer = '';
           try {

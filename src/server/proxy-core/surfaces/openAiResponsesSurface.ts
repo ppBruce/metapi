@@ -1,7 +1,7 @@
 import { TextDecoder } from 'node:util';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { config, resolveProxyStreamIdleTimeoutMs } from '../../config.js';
-import { resolveRequestContextRequirement } from '../../shared/requestContextEstimate.js';
+import { countAssistantTurns, resolveRequestContextRequirement } from '../../shared/requestContextEstimate.js';
 import { reportProxyAllFailed } from '../../services/alertService.js';
 import { hasProxyUsagePayload, mergeProxyUsage, parseProxyUsage } from '../../services/proxyUsageParser.js';
 import { openAiResponsesTransformer } from '../../transformers/openai/responses/index.js';
@@ -69,7 +69,7 @@ import {
   getProxyMaxChannelRetries,
 } from '../../services/proxyChannelRetry.js';
 import { resolveSurfaceFirstByteWindowMs } from '../surfaceFirstByteWindow.js';
-import { createRequestTraceId } from '../../services/requestTraceId.js';
+import { setRequestTraceIdHeader, resolveRequestTraceId } from '../../services/requestTraceId.js';
 import { mapUpstreamErrorForClient } from '../../shared/siteProtocolProfile.js';
 import { tokenRouter } from '../../services/tokenRouter.js';
 import { buildProxyFailureDisposition } from '../../services/siteFailureClassification.js';
@@ -106,7 +106,7 @@ import {
 } from '../../services/proxyDebugTraceRuntime.js';
 import { runWithSiteApiEndpointPool, SiteApiEndpointRequestError } from '../../services/siteApiEndpointService.js';
 import {
-  buildForcedChannelUnavailableMessage,
+  resolveNoChannelFailure,
   canRetryChannelSelection,
   getTesterForcedChannelId,
   resolveProxyFailoverLimits,
@@ -177,6 +177,10 @@ export async function handleOpenAiResponsesSurfaceRequest(
       defaultOutputTokens: config.contextRoutingDefaultOutputTokens,
       marginPct: config.contextRoutingMarginPct,
     });
+  // Conversation length this request already carries: a site whose
+  // learned turn cap is reached answers with a terminal 4xx, so routing
+  // skips it up front (same capability store as the context window).
+  const conversationTurns = countAssistantTurns(request.body);
     let maxRetries = getProxyMaxChannelRetries();
   let failoverBudgetMs = 0;
   try {
@@ -188,7 +192,8 @@ export async function handleOpenAiResponsesSurfaceRequest(
     // keep static maxRetries fallback
   }
 
-    const requestTraceId = createRequestTraceId();
+    const requestTraceId = resolveRequestTraceId(request.headers);
+    setRequestTraceIdHeader(reply, requestTraceId);
     const failureToolkit = createSurfaceFailureToolkit({
       warningScope: 'responses',
       downstreamPath,
@@ -461,6 +466,7 @@ export async function handleOpenAiResponsesSurfaceRequest(
         forcedChannelId,
         downstreamApiKeyId,
         requiredContextTokens: contextRequirement.requiredTokens,
+        ...(conversationTurns > 0 ? { requiredTurns: conversationTurns } : {}),
       });
       inPlaceRetryChannel = null;
 
@@ -474,21 +480,23 @@ export async function handleOpenAiResponsesSurfaceRequest(
           );
           return reply.code(terminalFailure.status).send(terminalFailure.payload);
         }
-        const noChannelMessage = buildForcedChannelUnavailableMessage(forcedChannelId);
-        await reportProxyAllFailed({
-        model: requestedModel,
-        reason: forcedChannelId ? noChannelMessage : 'No available channels after retries',
-        outcome: forcedChannelId ? 'request_failed' : 'no_available_channels',
-        attemptedChannels: excludeChannelIds.length,
-        configuredAttempts: maxRetries + 1,
-      });
-        const payload = {
-          error: { message: noChannelMessage, type: 'server_error' as const },
-        };
-        await finalizeDebugFailure(503, payload, null);
-        return reply.code(503).send({
-          error: { message: noChannelMessage, type: 'server_error' },
+        const noChannel = await resolveNoChannelFailure({
+          requestedModel,
+          downstreamPolicy,
+          retryCount,
+          forcedChannelId,
         });
+        if (noChannel.reportAllFailed) {
+          await reportProxyAllFailed({
+            model: requestedModel,
+            reason: forcedChannelId ? noChannel.payload.error.message : 'No available channels after retries',
+            outcome: forcedChannelId ? 'request_failed' : 'no_available_channels',
+            attemptedChannels: excludeChannelIds.length,
+            configuredAttempts: maxRetries + 1,
+          });
+        }
+        await finalizeDebugFailure(noChannel.status, noChannel.payload, null);
+        return reply.code(noChannel.status).send(noChannel.payload);
       }
 
       excludeChannelIds.push(selected.channel.id);
@@ -1106,26 +1114,42 @@ requestStartedAtMs: startTime,
             cacheReadTokens: 0,
             cacheCreationTokens: 0,
             promptTokensIncludeCache: null,
+            reasoningTokens: 0,
           };
           let upstreamUsagePresent = false;
-          // Every stream failure below happens after the SSE response has been
-          // hijacked: no new HTTP response can be sent and channel failover is
-          // over, so the only work left is the same bookkeeping — drop the
-          // affinity hints, record the channel failure and close the debug
-          // trace. Four call sites used to spell this out by hand and had
-          // drifted (one missed the affinity clear, two missed the 502 status).
           const failStreamAttempt = async (errorMessage: string | null, latency: number) => {
+            const reason = errorMessage || 'stream processing failed';
             clearSurfaceChannelAffinity({
               stickySessionKey,
               selected,
               requestedModel,
               downstreamApiKeyId,
             });
+            if (!isFastifyReplyCommitted(reply)) {
+              const failureOutcome = await failureToolkit.handleDetectedFailure({
+                selected, requestedModel, modelName,
+                failure: { status: 502, reason },
+                isStream: true, firstByteLatencyMs,
+                latencyMs: latency, retryCount,
+                promptTokens: parsedUsage.promptTokens,
+                completionTokens: parsedUsage.completionTokens,
+                totalTokens: parsedUsage.totalTokens,
+                upstreamPath: successfulUpstreamPath,
+                upstreamHeaders: upstream.headers,
+              });
+              return continueAttemptOrTerminate({
+                selected, failureOutcome, status: 502, reason,
+                finalizeTerminalRetry: () => finalizeRetryAsUpstreamFailure(502, reason),
+                upstreamPath: successfulUpstreamPath,
+              });
+            }
             await failureToolkit.recordStreamFailure({
               selected,
               requestedModel,
               modelName,
-              errorMessage,
+              errorMessage: reason,
+              isStream: true,
+              firstByteLatencyMs,
               latencyMs: latency,
               retryCount,
               promptTokens: parsedUsage.promptTokens,
@@ -1135,14 +1159,19 @@ requestStartedAtMs: startTime,
               runtimeFailureStatus: 502,
             });
             await finalizeDebugFailure(502, {
-              error: {
-                message: errorMessage,
-                type: 'stream_error',
-              },
+              error: { message: reason, type: 'stream_error' },
             }, successfulUpstreamPath);
+            return 'terminal';
           };
           const writeLines = (lines: string[]) => {
+            if (lines.length === 0) return;
+            startSseResponse();
             for (const line of lines) reply.raw.write(line);
+          };
+          const streamResponse = {
+            end() {
+              if (streamStarted) reply.raw.end();
+            },
           };
           const websocketTransportRequest = isResponsesWebsocketTransportRequest(request.headers as Record<string, unknown>);
           const streamSession = openAiResponsesTransformer.proxyStream.createSession({
@@ -1160,21 +1189,21 @@ requestStartedAtMs: startTime,
             },
             writeLines,
             writeRaw: (chunk) => {
+              startSseResponse();
               reply.raw.write(chunk);
             },
           });
           if (!upstreamContentType.includes('text/event-stream')) {
             const rawText = await readRuntimeResponseText(upstream, bodyReadGuards);
             if (looksLikeResponsesSseText(rawText)) {
-              startSseResponse();
               const streamResult = await streamSession.run(
                 createSingleChunkStreamReader(rawText),
-                reply.raw,
+                streamResponse,
               );
               const latency = Date.now() - startTime;
 	              if (streamResult.status === 'failed') {
-	                await failStreamAttempt(streamResult.errorMessage, latency);
-	                return;
+	                if (await failStreamAttempt(streamResult.errorMessage, latency) === 'retried') continue;
+	                return reply;
 	              }
 
 	              await finalizeStreamSuccess(
@@ -1244,11 +1273,10 @@ finalizeTerminalRetry: () => finalizeRetryAsUpstreamFailure(failure.status, fail
 	              return reply;
             }
 
-            startSseResponse();
-            const streamResult = streamSession.consumeUpstreamFinalPayload(upstreamData, rawText, reply.raw);
+            const streamResult = streamSession.consumeUpstreamFinalPayload(upstreamData, rawText, streamResponse);
 	            if (streamResult.status === 'failed') {
-	              await failStreamAttempt(streamResult.errorMessage, latency);
-	              return;
+	              if (await failStreamAttempt(streamResult.errorMessage, latency) === 'retried') continue;
+	              return reply;
 	            }
 
 	            await finalizeStreamSuccess(
@@ -1265,8 +1293,6 @@ finalizeTerminalRetry: () => finalizeRetryAsUpstreamFailure(failure.status, fail
           });
 	            return;
 	          }
-
-          startSseResponse();
 
           let replayReader: ReturnType<typeof createSingleChunkStreamReader> | null = null;
           if (websocketTransportRequest) {
@@ -1314,12 +1340,12 @@ finalizeTerminalRetry: () => finalizeRetryAsUpstreamFailure(failure.status, fail
 
               const streamResult = await streamSession.run(
                 createSingleChunkStreamReader(rawText),
-                reply.raw,
+                streamResponse,
               );
               const latency = Date.now() - startTime;
               if (streamResult.status === 'failed') {
-                await failStreamAttempt(streamResult.errorMessage, latency);
-                return;
+                if (await failStreamAttempt(streamResult.errorMessage, latency) === 'retried') continue;
+                return reply;
               }
 
               await finalizeStreamSuccess(
@@ -1353,14 +1379,14 @@ finalizeTerminalRetry: () => finalizeRetryAsUpstreamFailure(failure.status, fail
             reply,
             () => (reader ? () => reader.cancel('client disconnected') : null),
           );
-          const streamResult = await streamSession.run(reader, reply.raw);
+          const streamResult = await streamSession.run(reader, streamResponse);
           unwireStreamCancel();
           rawText += decoder.decode();
 
           const latency = Date.now() - startTime;
 	          if (streamResult.status === 'failed') {
-	            await failStreamAttempt(streamResult.errorMessage, latency);
-	            return;
+	            if (await failStreamAttempt(streamResult.errorMessage, latency) === 'retried') continue;
+	            return reply;
 	          }
 
           // Once SSE has been hijacked and bytes may already be on the wire, we
